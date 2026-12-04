@@ -230,7 +230,9 @@ def run_one_step(session_id: str) -> Dict[str, Any]:
     try:
         record = execute_step(session)
     except StationInterrupted as exc:
-        # 步级原子性：引擎已回滚（实际从未修改提交状态），这里返回 409 与步前状态
+        # 步级原子性：引擎已回滚（实际从未修改提交状态）。
+        # 409 回传中断发生时锁内冻结的步前快照；即使另一个并发请求已经把
+        # 同一原步重试成功，本响应的权重与游标仍停在这次中断的步前。
         raise HTTPException(
             status_code=409,
             detail={
@@ -240,7 +242,7 @@ def run_one_step(session_id: str) -> Dict[str, Any]:
                 "attempt_step": exc.attempt,
                 "reason": exc.reason,
                 "processed_before_interrupt": exc.processed,
-                "session_state": session.to_dict(include_history=False),
+                "session_state": exc.state_before,
                 "retry": f"状态未提交：直接再次 POST /sessions/{session_id}/steps 即可重试第 {exc.attempt} 步原批次",
             },
         ) from exc
@@ -255,25 +257,23 @@ def run_one_step(session_id: str) -> Dict[str, Any]:
     return record.to_dict()
 
 
-@app.post("/sessions/{session_id}/run", tags=["训练会话"], summary="连续执行多步直到清单耗尽或达到上限")
+@app.post(
+    "/sessions/{session_id}/run",
+    tags=["训练会话"],
+    summary="连续执行多步直到清单耗尽或达到上限",
+    responses={
+        200: {"description": "正常结束（含清单已被并发请求取完的情况）；steps_executed 只计本次调用提交的步"},
+        404: {"description": "会话不存在"},
+    },
+)
 def run_steps(session_id: str, req: RunRequest) -> Dict[str, Any]:
     try:
         session = get_session(session_id)
     except SessionNotFound as exc:
         raise HTTPException(status_code=404, detail={"error": "session_not_found", "session_id": session_id}) from exc
 
-    result = run_until_done(session, max_steps=req.max_steps)
-    return {
-        **result,
-        "session": session.to_dict(),
-        "evaluation": evaluate_session_safe(session),
-    }
-
-
-def evaluate_session_safe(session: Any) -> Any:
-    from .engine import evaluate_session
-
-    return evaluate_session(session)
+    # 引擎负责：本次调用的步数计数、清单取完正常结束、停下时锁内快照与锁外回代评估
+    return run_until_done(session, max_steps=req.max_steps)
 
 
 # ---------------------------------------------------------------------------

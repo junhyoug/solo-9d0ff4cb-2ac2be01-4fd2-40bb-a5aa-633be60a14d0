@@ -19,7 +19,8 @@
 | 梯度按有效样本总数平均 | 两工位各自返回梯度**求和** `g_sum_i` 与有效数 `n_i`；协调器 `g = (g_sum_A + g_sum_B) / (n_A + n_B)`，再 `W ← W - lr·g` |
 | 两批都没有有效样本就只推进取样位置 | `total_valid == 0` 时权重不变、梯度为 null，两边游标仍推进到本窗口末尾，步报告 `skipped_update=true` |
 | 读不出的图返回文件名，其余继续 | 单图读取异常被工位捕获，写入 `unreadable[{station,path,filename,reason,...}]`，同窗口继续；会话级累计 + 每步明细 |
-| 任一工位中断，权重和两边位置停在步前，可重试原步 | 步的所有状态变更只在两工位都成功后于唯一提交点发生；`StationInterrupted` 抛出时不提交，返回 `409` + 步前状态；一次性故障自动解除，再次 `POST /sessions/{id}/steps` 重试同一 `attempt`、同一窗口 |
+| 任一工位中断，权重和两边位置停在步前，可重试原步 | 步的所有状态变更只在两工位都成功后于唯一提交点发生；`StationInterrupted` 抛出时不提交，返回 `409` + **中断瞬间锁内冻结的步前快照**；一次性故障自动解除，再次 `POST /sessions/{id}/steps` 重试同一 `attempt`、同一窗口 |
+| 同一会话并发训练（多个 `/steps`、`/run` 同时到达） | 会话级 `RLock` 串行化步提交；`/run` 发现清单已被（本调用或并发请求）取完即**正常 200 结束**，`steps_executed` 只计本次调用提交的步；响应里的结束标志/权重/游标/历史/回代评估全部取自停下时锁内冻结的快照，回代评估在锁外进行，**评估期间同一会话仍可提交后续训练步** |
 | Docker Compose 启动，从 /docs 试跑内置坏图和中断样例 | `Dockerfile` + `docker-compose.yml`；`POST /demo/bad-images`、`POST /demo/interrupt-retry` 一键编排；`http://localhost:8000/docs` |
 | 查看权重与各步有效样本数 | 每个步报告含 `weights_before/after`、`gradient_averaged_by_total_valid`、`total_valid`、`station_valid_counts`；`GET /sessions/{id}` 含完整历史 |
 
@@ -89,7 +90,8 @@ docker compose up --build
 3. `POST /sessions/{id}/faults`，body `{"station": 1, "at_attempt": 2}` 武装中断
    （也可用便捷接口 `POST /sessions/{id}/interrupt` 武装**下一步**）。
 4. 再次 `POST /sessions/{id}/steps`：返回 **409**，`detail.error="station_interrupted"`，
-   `detail.session_state` 显示 `step`、`weights`、两边 `cursors` 全部停在步前；
+   `detail.session_state` 是中断发生时锁内冻结的步前快照（`step`、`weights`、两边
+   `cursors` 全部停在步前）；即使此刻另一个并发请求已把同一原步重试成功，本 409 的快照也不会被新进度污染；
    一次性故障已消耗。
 5. 再调一次 `POST /sessions/{id}/steps`：**200**，即重试原步成功；
    `GET /sessions/{id}` 可随时查看权重、游标与 `history`。
@@ -115,8 +117,8 @@ DATA_PREFIX=$PWD/data BASE_URL=http://127.0.0.1:8000 bash scripts/curl_walkthrou
 | POST | `/sessions` | 创建会话，提交两份清单 + `batch_cap` + `learning_rate` + 可选 `fault` |
 | GET | `/sessions` | 会话摘要列表 |
 | GET | `/sessions/{id}` | 会话完整状态（权重/游标/累计坏图/全部步记录） |
-| POST | `/sessions/{id}/steps` | 执行一个同步步（中断返回 409） |
-| POST | `/sessions/{id}/run` | 连续执行到完成或 `max_steps` |
+| POST | `/sessions/{id}/steps` | 执行一个同步步（中断返回 409，体为中断瞬间冻结的步前快照） |
+| POST | `/sessions/{id}/run` | 连续执行到完成或 `max_steps`；清单取完正常结束，`steps_executed` 只计本次调用 |
 | POST | `/sessions/{id}/faults` | 武装指定工位/尝试的故障 |
 | DELETE | `/sessions/{id}/faults` | 清除故障 |
 | POST | `/sessions/{id}/interrupt` | 便捷武装下一步中断 |
@@ -165,19 +167,28 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ## 6. 自测
 
 ```bash
-python3 scripts/self_test.py
+python3 scripts/self_test.py            # 69 项：功能/回滚/HTTP + 同会话并发
+python3 scripts/concurrency_test.py     # 27 项：真实 uvicorn 进程下的并发回归
 # Docker 内：
 docker compose exec api python scripts/self_test.py
 ```
 
-`scripts/self_test.py` 共 56 项检查，覆盖：
+`scripts/self_test.py` 共 69 项检查，覆盖：
 
 - 坏图场景：各步有效样本数 `[8,4,0,8]`、12 个坏文件名全覆盖、坏图原因非空、
   零有效步 `skipped_update` 且权重不变、全坏窗口后继续训练、最终回代准确率 ≥ 0.9；
 - 中断场景：异常抛出、回滚后步数/权重/游标一致、重试使用同一权重与同一窗口、最终完成；
 - 引擎级：一次性故障消耗后重试成功、`fire_once=false` 持久故障可重复中断且状态始终步前；
 - HTTP（FastAPI TestClient 走完整 ASGI）：`/health`、`/docs` HTML、OpenAPI 路径与示例、
-  两个 demo 端点、创建/步/409/重试/run、`/interrupt`、422/404 校验、`station_a/station_b` 别名。
+  两个 demo 端点、创建/步/409/重试/run、`/interrupt`、422/404 校验、`station_a/station_b` 别名；
+- **同会话并发**：手动单步取最后一批与 `/run` 并发不产生 500、两个并发 `/run` 的
+  `steps_executed` 之和等于总会话步数且停下快照/回代评估一致、409 冻结快照不被并发重试污染、
+  回代评估期间同一会话仍能成功提交后续训练步。
+
+`scripts/concurrency_test.py` 另起一个**真实 uvicorn 进程**，用 httpx 多线程打真实 HTTP
+（TestClient 的 portal 会串行化响应构建，无法复现真实交错），共 27 项，覆盖：
+最后一批 `/steps`+`/run` 并发、双 `/run` 并发、409 与并发重试的快照隔离、持久故障双 409、
+评估期续训（引擎级放慢回代评估后抢锁提交）。
 
 自测默认使用独立临时目录生成样例，不污染仓库 `data/`。
 
@@ -207,8 +218,9 @@ docker compose exec api python scripts/self_test.py
 │   ├── demo.py        # 两个 /docs 一键场景编排与核对报告
 │   └── config.py      # 环境变量配置
 ├── scripts/
-│   ├── prepare_samples.py   # 生成内置样例（Docker 构建/入口也会调用）
-│   ├── self_test.py         # 56 项端到端自测
+│   ├── prepare_samples.py    # 生成内置样例（Docker 构建/入口也会调用）
+│   ├── self_test.py          # 69 项端到端自测（含同会话并发）
+│   ├── concurrency_test.py   # 27 项真实 uvicorn 并发回归（最后一批/双 run/409 冻结/评估期续训）
 │   ├── curl_walkthrough.sh  # 命令行演练
 │   └── docker-entrypoint.sh # 容器入口：先生成样例再启动 uvicorn
 ├── data/samples/      # 运行期生成（.gitignore 忽略；compose bind 挂载）
@@ -221,9 +233,16 @@ docker compose exec api python scripts/self_test.py
 
 ## 9. 已验证 / 未覆盖（边界）
 
-**已在本环境实际验证**：`scripts/self_test.py` 56 项全部通过；以真实 uvicorn 进程启动后
-用 curl 实测 `/docs`、`/openapi.json`、两个 demo 端点与 `curl_walkthrough.sh` 全流程
-（409 回滚体、重试 200、`/run` 完成）均符合预期。
+**已在本环境实际验证**：
+
+- `scripts/self_test.py` 69 项全部通过；`scripts/concurrency_test.py` 27 项在**真实 uvicorn
+  进程 + httpx 多线程**下连续多轮全部通过；
+- 以真实 uvicorn 进程启动后用 curl 实测 `/docs`、`/openapi.json`、两个 demo 端点与
+  `curl_walkthrough.sh` 全流程（409 回滚体、重试 200、`/run` 完成）均符合预期；
+- 并发场景实测：手动单步恰好取完最后一批时并发 `/run` 不再出现 500（修复前可稳定复现
+  `SessionCompleted` 穿透到 500）；两个并发 `/run` 的 `steps_executed` 正确分摊且合计等于
+  总会话步数，停下快照/回代评估一致；409 响应在并发重试成功后仍携带中断步前的冻结快照；
+  回代评估期间同一会话可成功提交后续训练步。
 
 **本沙箱没有 Docker daemon / docker CLI**，因此未能在此环境实际执行
 `docker compose up --build`；compose 文件按 Compose 规范编写并做了 YAML/配置校验，
@@ -235,6 +254,8 @@ docker compose exec api python scripts/self_test.py
   如需持久化可加 SQLite/Redis 与任务表。
 - 中断是**确定性故障注入**（武装故障/`/interrupt`），用于严格验证回滚重试协议；
   真实进程被 kill 的场景需要配合后台任务与持久化游标（当前步协议本身已保证状态原子性）。
+- 并发控制基于单进程内的会话级 `RLock`；多副本/多进程部署时需要把会话状态与锁外置
+  （例如 Redis 分布式锁 + 数据库游标），当前 API 契约可保持不变。
 - 模型是 2 特征线性逻辑回归的流程演示，不是真实封口检测精度方案；
   生产可替换为 CNN/视觉模型，但“清单 → 双工位同步步 → 有效样本平均梯度 → 原子步”的
   编排协议可直接复用。

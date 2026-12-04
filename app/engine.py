@@ -43,11 +43,22 @@ from .schemas import FaultIn, SessionCreate
 class StationInterrupted(Exception):
     """某个工位在步处理过程中中断（故障注入 / 外部信号）。"""
 
-    def __init__(self, station: int, attempt: int, reason: str, processed: int = 0):
+    def __init__(
+        self,
+        station: int,
+        attempt: int,
+        reason: str,
+        processed: int = 0,
+        state_before: Optional[Dict[str, Any]] = None,
+    ):
         self.station = station
         self.attempt = attempt
         self.reason = reason
         self.processed = processed
+        # 中断发生时（仍持锁、本步从未提交）冻结的步前会话快照。
+        # 路由层 409 必须回传这份冻结快照，而不是事后实时读取会话——
+        # 否则另一个并发请求重试成功后，409 会带回别人的新进度。
+        self.state_before = state_before
         super().__init__(
             f"工位 {station} 在第 {attempt} 次步尝试中断：{reason}（已处理 {processed} 条，"
             f"本步未提交，权重与取样位置停在步前，可重试原步）"
@@ -235,53 +246,58 @@ class Session:
 
     def core_state(self) -> Dict[str, Any]:
         """回滚核对用的核心状态：步数、权重、两边游标。"""
-        return {
-            "step": self.step,
-            "weights": weights_to_dict(self.weights),
-            "cursors": [
-                {"station": i, "name": self.station_names[i], "position": self.cursor[i]}
-                for i in range(2)
-            ],
-        }
+        with self.lock:
+            return {
+                "step": self.step,
+                "weights": weights_to_dict(self.weights),
+                "cursors": [
+                    {"station": i, "name": self.station_names[i], "position": self.cursor[i]}
+                    for i in range(2)
+                ],
+            }
 
     def fault_view(self) -> Optional[Dict[str, Any]]:
-        return dict(self.fault) if self.fault else None
+        with self.lock:
+            return dict(self.fault) if self.fault else None
 
     def to_dict(self, include_history: bool = True) -> Dict[str, Any]:
-        cursors = []
-        for i in range(2):
-            total = len(self.entries[i])
-            pos = self.cursor[i]
-            cursors.append(
-                {
-                    "station": i,
-                    "name": self.station_names[i],
-                    "position": pos,
-                    "total_entries": total,
-                    "remaining": max(0, total - pos),
-                }
-            )
-        return {
-            "session_id": self.id,
-            "name": self.name,
-            "created_at": self.created_at,
-            "status": self.status,
-            "step": self.step,
-            "batch_cap": self.batch_cap,
-            "learning_rate": self.learning_rate,
-            "weights": weights_to_dict(self.weights),
-            "cursors": cursors,
-            "totals": {
-                "valid_samples": len(self.sample_log),
-                "unreadable_images": len(self.unreadable_log),
-                "steps_committed": len(self.history),
-            },
-            "manifests": self.manifests,
-            "fault": self.fault_view(),
-            "last_error": self.last_error,
-            "unreadable": [u.to_dict() for u in self.unreadable_log],
-            "history": [h.to_dict() for h in self.history] if include_history else [],
-        }
+        # 持锁取一致快照：并发请求正在提交别的步时，GET/响应里的权重、游标、
+        # 步数、历史必须来自同一个时刻，不能拼出“新游标 + 旧权重”之类的混合态。
+        with self.lock:
+            cursors = []
+            for i in range(2):
+                total = len(self.entries[i])
+                pos = self.cursor[i]
+                cursors.append(
+                    {
+                        "station": i,
+                        "name": self.station_names[i],
+                        "position": pos,
+                        "total_entries": total,
+                        "remaining": max(0, total - pos),
+                    }
+                )
+            return {
+                "session_id": self.id,
+                "name": self.name,
+                "created_at": self.created_at,
+                "status": self.status,
+                "step": self.step,
+                "batch_cap": self.batch_cap,
+                "learning_rate": self.learning_rate,
+                "weights": weights_to_dict(self.weights),
+                "cursors": cursors,
+                "totals": {
+                    "valid_samples": len(self.sample_log),
+                    "unreadable_images": len(self.unreadable_log),
+                    "steps_committed": len(self.history),
+                },
+                "manifests": self.manifests,
+                "fault": self.fault_view(),
+                "last_error": (dict(self.last_error) if self.last_error else None),
+                "unreadable": [u.to_dict() for u in self.unreadable_log],
+                "history": [h.to_dict() for h in self.history] if include_history else [],
+            }
 
 
 # 进程内会话注册表（演示/单机足够；重启丢失属于已知边界）
@@ -317,22 +333,26 @@ def get_session(session_id: str) -> Session:
 def list_sessions() -> List[Dict[str, Any]]:
     with _REGISTRY_LOCK:
         sessions = list(_SESSIONS.values())
-    return [
-        {
-            "session_id": s.id,
-            "name": s.name,
-            "status": s.status,
-            "step": s.step,
-            "weights": weights_to_dict(s.weights),
-            "cursors": [s.cursor[i] for i in range(2)],
-            "totals": {
-                "valid_samples": len(s.sample_log),
-                "unreadable_images": len(s.unreadable_log),
-            },
-            "fault": s.fault_view(),
-        }
-        for s in sessions
-    ]
+    summaries: List[Dict[str, Any]] = []
+    for s in sessions:
+        # 每个会话各自持锁取一致摘要，避免与并发步提交读到半更新状态
+        with s.lock:
+            summaries.append(
+                {
+                    "session_id": s.id,
+                    "name": s.name,
+                    "status": s.status,
+                    "step": s.step,
+                    "weights": weights_to_dict(s.weights),
+                    "cursors": [s.cursor[i] for i in range(2)],
+                    "totals": {
+                        "valid_samples": len(s.sample_log),
+                        "unreadable_images": len(s.unreadable_log),
+                    },
+                    "fault": s.fault_view(),
+                }
+            )
+    return summaries
 
 
 def arm_fault(
@@ -344,30 +364,33 @@ def arm_fault(
 ) -> Dict[str, Any]:
     if station not in (0, 1):
         raise ValueError("station 只能是 0 或 1")
-    if session.status == "completed":
-        raise SessionCompleted(session.id)
-    if at_attempt is None:
-        at_attempt = session.step + 1
-    if at_attempt < session.step + 1:
-        raise ValueError(
-            f"at_attempt={at_attempt} 已过去：当前已提交 {session.step} 步，"
-            f"最早只能在第 {session.step + 1} 次尝试触发"
-        )
-    # 目标工位当前必须还有条目（故障触发的窗口非空才有演示意义）
-    if session.cursor[station] >= len(session.entries[station]):
-        raise ValueError(f"工位 {station} 的清单已取样完毕，无法再注入中断")
-    session.fault = {
-        "station": station,
-        "at_attempt": int(at_attempt),
-        "reason": reason or f"工位 {station} 中断（API 注入）",
-        "fire_once": bool(fire_once),
-        "fired": False,
-    }
-    return session.fault_view()  # type: ignore[return-value]
+    # 与并发步提交互斥：武装故障时读取的步数/游标必须是一致状态
+    with session.lock:
+        if session.status == "completed":
+            raise SessionCompleted(session.id)
+        if at_attempt is None:
+            at_attempt = session.step + 1
+        if at_attempt < session.step + 1:
+            raise ValueError(
+                f"at_attempt={at_attempt} 已过去：当前已提交 {session.step} 步，"
+                f"最早只能在第 {session.step + 1} 次尝试触发"
+            )
+        # 目标工位当前必须还有条目（故障触发的窗口非空才有演示意义）
+        if session.cursor[station] >= len(session.entries[station]):
+            raise ValueError(f"工位 {station} 的清单已取样完毕，无法再注入中断")
+        session.fault = {
+            "station": station,
+            "at_attempt": int(at_attempt),
+            "reason": reason or f"工位 {station} 中断（API 注入）",
+            "fire_once": bool(fire_once),
+            "fired": False,
+        }
+        return session.fault_view()  # type: ignore[return-value]
 
 
 def clear_fault(session: Session) -> None:
-    session.fault = None
+    with session.lock:
+        session.fault = None
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +538,9 @@ def execute_step(session: Session) -> StepRecord:
                 },
                 "retry": f"POST /sessions/{session.id}/steps 重试第 {attempt} 步原批次",
             }
+            # 仍在持锁：冻结一份完整会话快照给 409 响应。即便随后另一个并发
+            # 请求把同一原步重试成功，本响应也只反映“这次中断停下时”的步前状态。
+            exc.state_before = session.to_dict(include_history=False)
             raise
 
         # —— 两边都成功：汇总并提交 ——
@@ -570,10 +596,22 @@ def execute_step(session: Session) -> StepRecord:
 
 
 def run_until_done(session: Session, max_steps: int = 1000) -> Dict[str, Any]:
-    """连续执行步直到两份清单都取样完或达到上限；中断则立即停止并上报。"""
+    """连续执行步直到两份清单都取样完或达到上限；中断则立即停止并上报。
+
+    并发语义（同一会话可被多个请求同时驱动）：
+
+    - ``steps_executed`` **只统计本次调用实际提交的步**；别的请求提交的步不计入；
+    - 发现清单已被取完（含被并发请求抢先取完最后一批）时**正常结束**，
+      不再把 :class:`SessionCompleted` 抛成 500；
+    - 中断立即停在中断步前，返回 409 语义的中断信息；
+    - 返回里的完成标志、权重、游标、历史与回代评估，全部对应**本次连跑停下那一刻**
+      在锁内冻结的会话快照；快照取完即释放锁，因此回代评估期间同一会话仍可继续提交训练步。
+    """
     executed = 0
     interrupted: Optional[Dict[str, Any]] = None
-    while session.status != "completed" and executed < max_steps:
+    stop_reason = "completed"
+
+    while executed < max_steps:
         try:
             execute_step(session)
         except StationInterrupted as exc:
@@ -582,24 +620,62 @@ def run_until_done(session: Session, max_steps: int = 1000) -> Dict[str, Any]:
                 "attempt_step": exc.attempt,
                 "reason": exc.reason,
             }
+            stop_reason = "interrupted"
+            break
+        except SessionCompleted:
+            # 清单已取完：可能是本调用刚提交完最后一批，也可能是并发请求抢先取完。
+            # 两种情况都属于正常结束，而不是服务端错误。
+            stop_reason = "completed"
             break
         executed += 1
+    else:
+        # while 条件耗尽 = 达到本次调用的 max_steps 上限
+        stop_reason = "max_steps"
+
+    # 在锁内冻结“本次连跑停下时”的完整进度快照（权重/游标/历史/坏图/样本日志），
+    # 之后释放锁：回代评估不阻塞同一会话的后续训练步。
+    with session.lock:
+        snapshot = session.to_dict()
+        weights_copy = session.weights.copy()
+        samples_copy = list(session.sample_log)
+        completed_now = session.status == "completed"
+        if stop_reason == "max_steps" and completed_now:
+            stop_reason = "completed"
+
+    evaluation = _evaluate_samples(weights_copy, samples_copy)
+
     return {
         "steps_executed": executed,
-        "completed": session.status == "completed",
+        "completed": completed_now,
         "interrupted": interrupted is not None,
         "interruption": interrupted,
-        "max_steps_reached": executed >= max_steps and session.status != "completed",
+        "max_steps_reached": stop_reason == "max_steps",
+        "session": snapshot,
+        "evaluation": evaluation,
     }
 
 
 def evaluate_session(session: Session) -> Optional[Dict[str, Any]]:
-    """用最终权重在所有已提交的可读样本上做一次回代评估（演示模型是否学到）。"""
-    if not session.sample_log:
+    """用当前权重在所有已提交的可读样本上做一次回代评估（演示模型是否学到）。
+
+    只在取权重/样本快照时短暂持锁；numpy 计算在锁外进行，
+    因此评估期间同一会话仍可由其他请求继续提交训练步。
+    """
+    with session.lock:
+        weights_copy = session.weights.copy()
+        samples_copy = list(session.sample_log)
+    return _evaluate_samples(weights_copy, samples_copy)
+
+
+def _evaluate_samples(
+    weights: np.ndarray, samples: List[SampleRecord]
+) -> Optional[Dict[str, Any]]:
+    """对给定权重与样本快照做回代评估（纯计算，不触碰会话状态、不持锁）。"""
+    if not samples:
         return None
-    x = np.array([[s.z_mean, s.z_var] for s in session.sample_log], dtype=np.float64)
-    y = np.array([s.label for s in session.sample_log], dtype=np.int64)
-    p = predict_proba(session.weights, x)
+    x = np.array([[s.z_mean, s.z_var] for s in samples], dtype=np.float64)
+    y = np.array([s.label for s in samples], dtype=np.int64)
+    p = predict_proba(weights, x)
     pred = (p >= 0.5).astype(int)
     tp = int(np.sum((pred == 1) & (y == 1)))
     tn = int(np.sum((pred == 0) & (y == 0)))
@@ -613,7 +689,7 @@ def evaluate_session(session: Session) -> Optional[Dict[str, Any]]:
             "predicted": int(pred[i]),
             "probability_broken": round(float(p[i]), 6),
         }
-        for i, s in enumerate(session.sample_log)
+        for i, s in enumerate(samples)
         if int(pred[i]) != int(y[i])
     ]
     return {

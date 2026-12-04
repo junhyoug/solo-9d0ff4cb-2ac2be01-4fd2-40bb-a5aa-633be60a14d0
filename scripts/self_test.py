@@ -11,9 +11,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 # 让脚本无论从哪里启动都能 import 到仓库内的 app 包
@@ -336,6 +339,139 @@ def main() -> int:
             "batch_cap": 2,
         })
         check("station_a/station_b 成对别名创建 -> 200", r.status_code == 200, f"{r.status_code} {r.text[:200]}")
+
+    # ------------------------------------------------------------------
+    # 5) 同一会话并发训练（真实线程并发；引擎锁是正确性的唯一保障）
+    # ------------------------------------------------------------------
+    print("\n[5] 同一会话并发：/run 抢跑最后一批、409 冻结快照、评估期续训")
+    import threading
+
+    from app.engine import run_until_done
+
+    # 5.1 手动单步取最后一批 + 并发 /run：双方都不得 500，run 正常结束
+    with TestClient(app) as client:
+        r = client.post("/sessions", json={
+            "manifests": spec_ir["manifests"], "batch_cap": 4, "learning_rate": 1.0})
+        sid = r.json()["session_id"]
+        client.post(f"/sessions/{sid}/steps")
+        client.post(f"/sessions/{sid}/steps")  # 剩最后一批
+        conc: dict = {}
+        th1 = threading.Thread(target=lambda: conc.update(
+            step=client.post(f"/sessions/{sid}/steps")))
+        th2 = threading.Thread(target=lambda: conc.update(
+            run=client.post(f"/sessions/{sid}/run", json={"max_steps": 10})))
+        th1.start(); th2.start(); th1.join(); th2.join()
+        check("最后一批并发：/steps 与 /run 都不返回 500",
+              conc["step"].status_code != 500 and conc["run"].status_code != 500,
+              f"{conc['step'].status_code} {conc['run'].status_code} {conc['run'].text[:200]}")
+        run_body = conc["run"].json()
+        check("并发 /run 正常 200 结束且 completed=true",
+              conc["run"].status_code == 200 and run_body["completed"] is True,
+              conc["run"].text[:200])
+        check("并发 /run 的 steps_executed 只计本次调用提交的步（0 或 1）",
+              run_body["steps_executed"] in (0, 1), str(run_body["steps_executed"]))
+        check("并发 /run 快照为最终进度 step=3/游标[12,12]，回代评估 24 样本",
+              run_body["session"]["step"] == 3
+              and [c["position"] for c in run_body["session"]["cursors"]] == [12, 12]
+              and run_body["evaluation"]["n_readable_samples"] == 24,
+              str({k: run_body["session"][k] for k in ("step", "cursors")}))
+
+        # 5.2 两个 /run 并发：不 500、步数分摊、停下快照一致
+        r = client.post("/sessions", json={
+            "manifests": spec_ir["manifests"], "batch_cap": 4})
+        sid = r.json()["session_id"]
+        conc = {}
+        th1 = threading.Thread(target=lambda: conc.update(
+            a=client.post(f"/sessions/{sid}/run", json={"max_steps": 10})))
+        th2 = threading.Thread(target=lambda: conc.update(
+            b=client.post(f"/sessions/{sid}/run", json={"max_steps": 10})))
+        th1.start(); th2.start(); th1.join(); th2.join()
+        ja, jb = conc["a"].json(), conc["b"].json()
+        check("两个并发 /run 均为 200 且 steps_executed 之和=3",
+              conc["a"].status_code == 200 and conc["b"].status_code == 200
+              and ja["steps_executed"] + jb["steps_executed"] == 3,
+              f"{ja.get('steps_executed')}+{jb.get('steps_executed')}")
+        check("两个并发 /run 的完成标志/权重/游标/回代评估完全一致",
+              ja["completed"] is True and jb["completed"] is True
+              and ja["session"]["weights"] == jb["session"]["weights"]
+              and ja["session"]["cursors"] == jb["session"]["cursors"]
+              and ja["evaluation"] == jb["evaluation"], "快照不一致")
+
+        # 5.3 中断 409 冻结步前快照：并发重试成功也不污染 409 内容
+        r = client.post("/sessions", json={
+            "manifests": spec_ir["manifests"], "batch_cap": 4})
+        sid = r.json()["session_id"]
+        client.post(f"/sessions/{sid}/faults", json={"station": 1, "at_attempt": 1})
+        conc = {}
+        first_done = threading.Event()
+
+        def _first() -> None:
+            conc["first"] = client.post(f"/sessions/{sid}/steps")
+            first_done.set()
+
+        def _retry() -> None:
+            first_done.wait(timeout=15)
+            time.sleep(0.05)
+            conc["retry"] = client.post(f"/sessions/{sid}/steps")
+
+        th1 = threading.Thread(target=_first)
+        th2 = threading.Thread(target=_retry)
+        th1.start(); th2.start(); th1.join(); th2.join()
+        first, retry = conc["first"], conc["retry"]
+        check("并发中断/重试：首次 409、重试 200",
+              first.status_code == 409 and retry.status_code == 200
+              and retry.json()["step"] == 1,
+              f"{first.status_code} {retry.status_code}")
+        frozen = first.json()["detail"]["session_state"]
+        check("409 冻结快照停在中断步前（step=0/游标[0,0]/权重全 0），不受重试影响",
+              frozen["step"] == 0
+              and [c["position"] for c in frozen["cursors"]] == [0, 0]
+              and all(abs(frozen["weights"][k]) < 1e-12
+                      for k in ("w_mean", "w_var", "bias")),
+              json.dumps({k: frozen.get(k) for k in ("step", "cursors", "weights")}))
+        live = client.get(f"/sessions/{sid}").json()
+        check("实时会话已被重试推进到 step=1/游标[4,4]（与冻结快照并存）",
+              live["step"] == 1
+              and [c["position"] for c in live["cursors"]] == [4, 4],
+              f"step={live['step']} cursors={[c['position'] for c in live['cursors']]}")
+
+    # 5.4 引擎级：回代评估在锁外，评估期间同一会话可继续提交训练步
+    import app.engine as engine_mod
+    session_c = create_session(SessionCreate(
+        manifests=spec_ir["manifests"], batch_cap=4, learning_rate=1.0, name="selftest-conc-eval"))
+    execute_step(session_c)  # 先有 1 步样本
+    eval_started = threading.Event()
+    release_eval = threading.Event()
+    _orig_eval = engine_mod._evaluate_samples
+
+    def _slow_eval(weights, samples):
+        eval_started.set()
+        release_eval.wait(timeout=15)
+        return _orig_eval(weights, samples)
+
+    engine_mod._evaluate_samples = _slow_eval
+    run_holder: dict = {}
+    try:
+        th = threading.Thread(target=lambda: run_holder.update(
+            body=run_until_done(session_c, max_steps=1)))
+        th.start()
+        check("等待 /run 进入回代评估", eval_started.wait(timeout=15), "评估未开始")
+        rec = execute_step(session_c)  # 评估期间抢锁续训
+        check("回代评估期间另一请求成功提交后续训练步（step=3 并 completed）",
+              rec.step == 3 and session_c.status == "completed",
+              f"step={rec.step} status={session_c.status}")
+        release_eval.set()
+        th.join(timeout=15)
+        check("评估中的 /run 线程正常结束", not th.is_alive(), "线程卡住")
+    finally:
+        engine_mod._evaluate_samples = _orig_eval
+    body_c = run_holder["body"]
+    check("/run 快照停在评估前 step=2，评估基于停下时权重/样本",
+          body_c["session"]["step"] == 2
+          and body_c["evaluation"]["n_readable_samples"]
+          == body_c["session"]["totals"]["valid_samples"]
+          and body_c["steps_executed"] == 1,
+          f"snapshot_step={body_c['session']['step']} executed={body_c['steps_executed']}")
 
     return _summary(passed, failures)
 
